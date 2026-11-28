@@ -19,6 +19,9 @@ GNSS (from the cube; days are the last axis everywhere):
      largest |z| of up at each W, and from the 90-day horizontal anomalies a uniform strain fit (at least
      STRAIN_MIN stations): |dilatation| and maximum shear in nanostrain, as log10(1 + x). n_gnss = stations with
      a 90-day horizontal z.
+  5. Sub-daily scatter (scatter.py: log10 robust spread of the 5-minute positions per day): horizontal (mean of
+     east and north) and up, minus the same day's mean over stations more than FAR_KM away; z of the mean of the
+     last SCATTER_DAYS days against the baseline days, as in 3. Per cell: largest z of each (sH7, sU7).
 Rivals:
   rate      log10 of the Gaussian-weighted (RATE_SIGMA_KM) count of M >= 5 events of the list since RATE_START,
             per year, up to day t (plus RATE_FLOOR)
@@ -66,7 +69,9 @@ SMALL_RADIUS_KM = 50.0
 EMSC_START = dt.date(2004, 1, 1)
 KM_PER_DEG = 111.19
 
-GNSS_NAMES = ["zH30", "zH90", "zU30", "zU90", "dil90", "shear90", "n_gnss"]
+GNSS_NAMES = ["zH30", "zH90", "zU30", "zU90", "dil90", "shear90", "n_gnss", "sH7", "sU7"]
+SCATTER_DAYS = 7
+SCATTER_MIN = 5
 RIVAL_NAMES = ["rate", "n7", "n30", "bg30"]
 
 
@@ -171,7 +176,30 @@ def strain(ae: np.ndarray, an: np.ndarray, x: np.ndarray, y: np.ndarray):
     return dil, shear
 
 
-def cell_gnss_features(anom: dict, lat, lon, cells) -> np.ndarray:
+def scatter_z(lsc: np.ndarray, lat, lon) -> np.ndarray:
+    """lsc (S, 3, D) log10 scatter -> z (S, 2, D) of horizontal and up scatter, network part removed."""
+    import warnings
+    with warnings.catch_warnings(), np.errstate(invalid="ignore"):
+        warnings.simplefilter("ignore", RuntimeWarning)                  # days with no horizontal value
+        v = np.stack([np.nanmean(lsc[:, :2], axis=1), lsc[:, 2]], axis=1)
+    valid = np.isfinite(v)
+    d = haversine_km(lat[:, None], lon[:, None], lat[None, :], lon[None, :])
+    far = (d > FAR_KM).astype(float)
+    num = np.einsum("sf,fcd->scd", far, np.where(valid, v, 0.0))
+    cnt = np.einsum("sf,fcd->scd", far, valid.astype(float))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        x = v - np.where(cnt >= FAR_MIN, num / cnt, np.nan)
+    s, n = window_sum(x, SCATTER_DAYS - 1, 0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        q = np.where(n >= SCATTER_MIN, s / n, np.nan)
+    m1 = trailing_mean(q, BASE_GAP + BASE_DAYS - 1, BASE_GAP, SIGMA_MIN)
+    m2 = trailing_mean(q ** 2, BASE_GAP + BASE_DAYS - 1, BASE_GAP, SIGMA_MIN)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        sd = np.sqrt(np.clip(m2 - m1 ** 2, 0, None))
+        return np.where(sd > 0, (q - m1) / sd, np.nan)
+
+
+def cell_gnss_features(anom: dict, lat, lon, cells, zsc=None) -> np.ndarray:
     """cells: list of (lat, lon) centres -> (C, D, len(GNSS_NAMES))."""
     d_all = anom[WINDOWS[0]][1].shape[-1]
     out = np.full((len(cells), d_all, len(GNSS_NAMES)), np.nan, dtype=np.float32)
@@ -192,6 +220,8 @@ def cell_gnss_features(anom: dict, lat, lon, cells) -> np.ndarray:
         cols += [np.log10(1 + dil * 1e3), np.log10(1 + shear * 1e3)]   # mm/km = microstrain; x1e3 -> nanostrain
         z90 = anom[90][1][k]
         cols.append(np.isfinite(np.sqrt(z90[:, 0] ** 2 + z90[:, 1] ** 2)).sum(axis=0).astype(float))
+        for j in range(2):
+            cols.append(_nanmax(zsc[k][:, j], axis=0) if zsc is not None else np.full(d_all, np.nan))
         out[i] = np.stack(cols, axis=-1)
     return out
 
@@ -241,13 +271,14 @@ def read_emsc(path: Path) -> list[dict]:
     return out
 
 
-def gnss_cell_days(pos, step, lat, lon, cells):
-    """The whole GNSS chain on cube arrays (pos S x D x 3) -> (C, D, len(GNSS_NAMES))."""
+def gnss_cell_days(pos, step, lat, lon, cells, lsc=None):
+    """The whole GNSS chain on cube arrays (pos S x D x 3, lsc S x D x 3 or None) -> (C, D, len(GNSS_NAMES))."""
     p = np.transpose(pos, (0, 2, 1))
     inc = increments(p, step)
     r = remove_common_mode(inc, lat, lon)
     anom = station_anomalies(r)
-    return cell_gnss_features(anom, lat, lon, cells)
+    zsc = scatter_z(np.transpose(lsc, (0, 2, 1)).astype(np.float64), lat, lon) if lsc is not None else None
+    return cell_gnss_features(anom, lat, lon, cells, zsc)
 
 
 def main(argv=None) -> int:
@@ -256,6 +287,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--cube", type=Path, default=Path("data/cube/cube.npz"))
     ap.add_argument("--labels", type=Path, default=Path("data/labels"))
+    ap.add_argument("--scatter", type=Path, default=Path("data/cube/scatter.npz"))
     ap.add_argument("--emsc", type=Path, default=Path("data/catalog/emsc_m3.csv"))
     ap.add_argument("--events", type=Path, default=Path("catalog/events_m5_usgs.csv"))
     ap.add_argument("--out", type=Path, default=Path("data/features/features.npz"))
@@ -270,7 +302,9 @@ def main(argv=None) -> int:
     assert [c["cell"] for c in cells] == list(lab["cells"])
     centres = [(float(c["lat"]), float(c["lon"])) for c in cells]
 
-    g = gnss_cell_days(cube["pos"], cube["step"], cube["lat"], cube["lon"], centres)
+    sc = np.load(args.scatter)
+    assert list(sc["stations"]) == list(cube["stations"]) and list(sc["days"]) == list(cube["days"])
+    g = gnss_cell_days(cube["pos"], cube["step"], cube["lat"], cube["lon"], centres, sc["lsc"])
     i0 = cube_days.index(issue_days[0])
     g = g[:, i0:i0 + len(issue_days)]
     m5 = [e for e in read_events(args.events) if e["time"].date() < P.TEST_START]
@@ -287,7 +321,8 @@ def main(argv=None) -> int:
               if k.isupper() and isinstance(v, (int, float, tuple, dt.date))}
     prov = {"tool": "gnss_forecasting.features", "argv": sys.argv, "commit": git_commit(),
             "versions": {"python": platform.python_version(), "numpy": np.__version__}, "parameters": params,
-            "inputs": {str(p): sha256(p) for p in (args.cube, args.labels / "labels.npz", args.emsc, args.events)},
+            "inputs": {str(p): sha256(p) for p in (args.cube, args.scatter, args.labels / "labels.npz", args.emsc,
+                                                  args.events)},
             "share_defined": cover,
             "written_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
     args.out.with_suffix(".provenance.json").write_text(json.dumps(prov, indent=2))

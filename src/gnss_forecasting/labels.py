@@ -87,16 +87,18 @@ def read_events(path: Path) -> list[dict]:
 
 
 def mainshock_flags(events: list[dict]) -> list[bool]:
-    """True when no earlier event of the list (M >= MIN_MAG) lies within MAINSHOCK_RADIUS_KM in the previous
-    MAINSHOCK_DAYS days."""
-    win = dt.timedelta(days=P.MAINSHOCK_DAYS)
+    """True unless the event falls inside the Gardner-Knopoff window (protocol.gk_window) of an earlier event of
+    the list with M >= MIN_MAG that is at least as large."""
     flags = []
     for i, e in enumerate(events):
         main = True
         for o in events[:i]:
-            if o["mag"] < P.MIN_MAG or not (dt.timedelta(0) < e["time"] - o["time"] <= win):
+            if o["mag"] < P.MIN_MAG or o["mag"] < e["mag"]:
                 continue
-            if haversine_km(e["lat"], e["lon"], o["lat"], o["lon"]) <= P.MAINSHOCK_RADIUS_KM:
+            km, days = P.gk_window(o["mag"])
+            if not (dt.timedelta(0) < e["time"] - o["time"] <= dt.timedelta(days=days)):
+                continue
+            if haversine_km(e["lat"], e["lon"], o["lat"], o["lon"]) <= km:
                 main = False
                 break
         flags.append(main)
@@ -172,7 +174,7 @@ def main(argv=None) -> int:
         w = csv.writer(f, lineterminator="\n")
         w.writerow(["id", "time", "magnitude", "latitude", "longitude", "mainshock", "cell"])
         for e, m in zip(events, flags):
-            if e["time"].date() < P.DEV_START - dt.timedelta(days=P.MAINSHOCK_DAYS):
+            if e["time"].date() < P.DEV_START - dt.timedelta(days=round(P.gk_window(8.0)[1])):
                 continue
             rc = cell_of(e["lat"], e["lon"])
             w.writerow([e["id"], e["time"].isoformat(), e["mag"], e["lat"], e["lon"], int(m),

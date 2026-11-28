@@ -12,3 +12,4 @@ wheels/
 # Data and logs (not tracked)
 data/
 logs/
+runs/

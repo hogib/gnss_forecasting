@@ -35,13 +35,23 @@ def test_event_outside_kept_cells_gives_no_label():
     assert y_all.sum() == 0
 
 
+def test_gk_window_constants():
+    km, days = P.gk_window(5.0)
+    assert abs(km - 40.0) < 0.5 and abs(days - 143.7) < 0.5
+    km, days = P.gk_window(7.1)
+    assert abs(km - 72.8) < 0.5 and abs(days - 925.0) < 2
+
+
 def test_mainshock_rule():
     ev = [_ev("2011-10-23T10:41:00", 38.7, 43.4, 7.1, "van"),
-          _ev("2011-11-09T19:23:00", 38.4, 43.3, 5.6, "after_near"),        # 35 km, 17 days later
+          _ev("2011-11-09T19:23:00", 38.4, 43.3, 5.6, "after_near"),        # 35 km, 17 days after Van
           _ev("2011-11-20T00:00:00", 37.0, 30.0, 5.0, "far_away"),
-          _ev("2011-12-20T00:00:00", 38.5, 43.3, 5.0, "after_58d"),          # 58 days after Van
-          _ev("2012-03-01T00:00:00", 38.5, 43.3, 5.0, "after_71d")]          # 71 days after the previous one
-    assert L.mainshock_flags(ev) == [True, False, True, False, True]
+          _ev("2012-03-01T00:00:00", 38.5, 43.3, 5.0, "after_130d"),         # inside Van's 925 days / 73 km
+          _ev("2014-06-01T00:00:00", 38.5, 43.3, 5.0, "after_950d"),         # outside Van's window
+          _ev("2014-06-02T00:00:00", 38.55, 43.3, 6.0, "bigger_next_day"),   # larger than the earlier one
+          _ev("2014-07-01T00:00:00", 38.5, 43.3, 5.0, "after_6"),            # inside the M6.0's window
+          _ev("2015-08-01T00:00:00", 37.0, 30.1, 5.0, "after_far_away")]     # 619 days after an M5.0: outside
+    assert L.mainshock_flags(ev) == [True, False, True, False, True, True, False, True]
 
 
 def test_ngl_date():

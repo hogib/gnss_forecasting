@@ -29,16 +29,22 @@ def test_window_sum_matches_a_loop():
 def test_gnss_features_use_no_later_day():
     pos, step, lat, lon = _synthetic()
     cells = [(39.0, 33.0), (38.0, 30.0)]
-    a = F.gnss_cell_days(pos, step, lat, lon, cells)
+    lsc = np.random.default_rng(3).normal(0.8, 0.1, pos.shape)
+    a = F.gnss_cell_days(pos, step, lat, lon, cells, lsc)
     t0 = 1100
     later = pos.copy()
     later[:, t0 + 1:] += np.random.default_rng(1).normal(0, 50, later[:, t0 + 1:].shape)
+    lsc2 = lsc.copy()
+    lsc2[:, t0 + 1:] += 2.0
     st2 = step.copy()
     st2[:, t0 + 5] = True
-    b = F.gnss_cell_days(later, st2, lat, lon, cells)
+    b = F.gnss_cell_days(later, st2, lat, lon, cells, lsc2)
     np.testing.assert_array_equal(a[:, :t0 + 1], b[:, :t0 + 1])
     assert not np.allclose(np.nan_to_num(a[:, t0 + 20:]), np.nan_to_num(b[:, t0 + 20:]))
     assert np.isfinite(a[:, 1000, :4]).all()                            # z defined once the baseline exists
+    names = F.GNSS_NAMES
+    assert np.isfinite(a[:, 1000, names.index('sH7')]).all() and np.isfinite(a[:, 1000, names.index('sU7')]).all()
+
 
 
 def test_logged_step_does_not_show_as_a_transient():
@@ -72,3 +78,16 @@ def test_rivals_use_no_later_event():
     t0 = (dt.date(2010, 2, 28) - days[0]).days
     np.testing.assert_array_equal(a[:, :t0 + 1], b[:, :t0 + 1])
     assert a[0, (dt.date(2010, 2, 1) - days[0]).days, 1] > 0 == a[0, (dt.date(2010, 1, 31) - days[0]).days, 1]
+
+
+def test_scatter_rise_at_one_station_shows_and_network_rise_does_not():
+    pos, step, lat, lon = _synthetic()
+    lsc = np.random.default_rng(3).normal(0.8, 0.05, (pos.shape[0], 3, pos.shape[1]))
+    base = F.scatter_z(lsc, lat, lon)
+    one = lsc.copy()
+    one[4, :, 1200:] += 0.5                                            # one station gets noisier
+    z1 = F.scatter_z(one, lat, lon)
+    assert z1[4, 0, 1210] > 5 and abs(base[4, 0, 1210]) < 4
+    net = lsc + np.where(np.arange(pos.shape[1]) >= 1200, 0.5, 0.0)    # the whole network gets noisier
+    zn = F.scatter_z(net, lat, lon)
+    assert np.nanmax(np.abs(zn[:, :, 1210])) < 4

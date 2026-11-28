@@ -5,7 +5,8 @@
 
 Models (each: standardised features, L2 logistic regression, C=1):
   rivals  rate, n7, n30, bg30
-  gnss    log1p of zH30, zH90, zU30, zU90; dil90 and shear90 (0 where undefined) and has_strain
+  gnss    log1p of zH30, zH90, zU30, zU90; dil90 and shear90 (0 where undefined) and has_strain; sH7 and sU7
+          (sub-daily scatter z, 0 where undefined) and has_scatter
   both    rivals + gnss
 All three are scored on the same cell-days: train issue days with a label and the four GNSS z features
 defined. For held-out year Y the model is fitted on the other train years, without the issue days within
@@ -40,6 +41,7 @@ from .fetch_kenv import git_commit, sha256
 
 Z = ["zH30", "zH90", "zU30", "zU90"]
 STRAIN = ["dil90", "shear90"]
+SCATTER = ["sH7", "sU7"]
 RIVALS = ["rate", "n7", "n30", "bg30"]
 MODELS = {"rivals": "rivals", "gnss": "gnss", "both": "both"}
 YEARS = list(range(P.DEV_START.year, P.VAL_START.year))
@@ -51,6 +53,7 @@ def design(x: np.ndarray, names: list[str], model: str) -> np.ndarray:
     gn = [np.log1p(np.abs(col[n])) for n in Z]
     has = np.isfinite(col["dil90"]).astype(float)
     gn += [np.nan_to_num(col[n], nan=0.0) for n in STRAIN] + [has]
+    gn += [np.nan_to_num(col[n], nan=0.0) for n in SCATTER] + [np.isfinite(col["sH7"]).astype(float)]
     cols = {"rivals": rv, "gnss": gn, "both": rv + gn}[model]
     return np.stack(cols, axis=1)
 
@@ -97,7 +100,7 @@ def shift_null(args) -> int:
     dd = days[tr]
     yr = np.array([d.year for d in dd])
     C, Dt, nF = X0.shape
-    gcols = [names.index(n) for n in Z + STRAIN + ["n_gnss"]]
+    gcols = [names.index(n) for n in Z + STRAIN + SCATTER + ["n_gnss"]]
     y = lab["y_main"][:, tr].reshape(-1)
     day_idx = np.tile(np.arange(Dt), C)
     rng = np.random.default_rng(20261128)
