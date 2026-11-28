@@ -43,6 +43,13 @@ def test_candidates_prefer_bhz_and_respect_epochs():
     assert ke.candidates(e, dt.date(2009, 5, 1)) == [("BHZ", "")]
 
 
+def test_shards_split_the_stations_without_overlap():
+    st = ["D", "A", "C", "B", "E"]
+    a, b = ke.shard_stations(st, "0/2"), ke.shard_stations(st, "1/2")
+    assert a == ["A", "C", "E"] and b == ["B", "D"]
+    assert ke.shard_stations(st, "0/1") == sorted(st)
+
+
 def test_held_out_list_is_read():
     held = set(ke.HELD_OUT.read_text().split())
     assert {"SLVT", "MRMT", "MARM"} <= held

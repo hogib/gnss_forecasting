@@ -153,6 +153,14 @@ def candidates(epochs, day: dt.date) -> list[tuple[str, str]]:
     return sorted(found, key=lambda cl: (CHANNELS.index(cl[0]), cl[1]))
 
 
+def shard_stations(stations, shard: str) -> list[str]:
+    """The stations of shard 'K/N': every N-th of the sorted codes, starting at the K-th (0-based)."""
+    k, n = (int(v) for v in shard.split("/"))
+    if not 0 <= k < n:
+        raise ValueError(f"shard {shard}: need 0 <= K < N")
+    return [s for i, s in enumerate(sorted(stations)) if i % n == k]
+
+
 def day_envelope(raw: bytes, cha: str, loc: str, day: dt.date):
     """log10 band RMS (float16, bands x 86400), sampling rate, coverage, gaps."""
     from obspy import UTCDateTime, read
@@ -249,6 +257,8 @@ def main(argv=None) -> int:
     ap.add_argument("--end", default="2016-01-01", help="day after the last")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--stations", nargs="*", help="only these station codes")
+    ap.add_argument("--shard", default="0/1", help="K/N: only every N-th station of the sorted list, from the "
+                                                   "K-th (0-based), to split the work between machines")
     ap.add_argument("--log", type=Path, default=Path("logs/ko_envelopes.log"))
     ap.add_argument("--min-free-gb", type=float, default=20.0, help="stop submitting below this much free space")
     ap.add_argument("--limit", type=int, help="stop after this many station-days (trials)")
@@ -284,7 +294,9 @@ def main(argv=None) -> int:
     epochs = {s: e for s, e in epochs.items() if s not in held}
     if args.stations:
         epochs = {s: e for s, e in epochs.items() if s in set(args.stations)}
-    log(f"{len(epochs)} KO stations with BHZ/HHZ in the box; held out and never requested: {skipped}")
+    epochs = {s: epochs[s] for s in shard_stations(epochs, args.shard)}
+    log(f"{len(epochs)} KO stations with BHZ/HHZ in the box (shard {args.shard}); "
+        f"held out and never requested: {skipped}")
 
     for sta in sorted(epochs):
         dest = meta / "stationxml" / f"KO.{sta}.xml"
@@ -321,6 +333,7 @@ def main(argv=None) -> int:
     prov = {
         "tool": "gnss_forecasting.ko_envelopes", "argv": sys.argv,
         "parameters": {"start": str(first), "end": str(end), "workers": args.workers, "stations": args.stations,
+                       "shard": args.shard, "shard_stations": sorted(epochs),
                        "box": BOX, "channels": CHANNELS, "bands_hz": BANDS, "filter_order": FILTER_ORDER,
                        "gap_fill_s": GAP_FILL, "min_piece_s": MIN_PIECE, "pad_s": PAD, "storage": "log10 float16"},
         "source": {"dataselect": f"{KOERI}/dataselect/1/query", "station": f"{KOERI}/station/1/query"},
