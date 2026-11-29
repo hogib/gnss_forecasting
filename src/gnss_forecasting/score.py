@@ -8,6 +8,7 @@ Models (each: standardised features, L2 logistic regression, C=1):
   gnss    log1p of zH30, zH90, zU30, zU90; dil90 and shear90 (0 where undefined) and has_strain; sH7 and sU7
           (sub-daily scatter z, 0 where undefined) and has_scatter
   both    rivals + gnss
+  deep    rivals + the encoder's cell features (deep/embed.py; 0 where undefined) and has_deep, only with --deep
 All three are scored on the same cell-days: train issue days with a label and the four GNSS z features
 defined. For held-out year Y the model is fitted on the other train years, without the issue days within
 HORIZON_DAYS of Y (their 14-day windows would share events with Y).
@@ -54,6 +55,10 @@ def design(x: np.ndarray, names: list[str], model: str) -> np.ndarray:
     has = np.isfinite(col["dil90"]).astype(float)
     gn += [np.nan_to_num(col[n], nan=0.0) for n in STRAIN] + [has]
     gn += [np.nan_to_num(col[n], nan=0.0) for n in SCATTER] + [np.isfinite(col["sH7"]).astype(float)]
+    if model == "deep":
+        dn = [n for n in names if n.startswith("pc")]
+        dp = [np.nan_to_num(col[n], nan=0.0) for n in dn] + [np.isfinite(col[dn[0]]).astype(float)]
+        return np.stack(rv + dp, axis=1)
     cols = {"rivals": rv, "gnss": gn, "both": rv + gn}[model]
     return np.stack(cols, axis=1)
 
@@ -90,21 +95,33 @@ def loyo_auc(D, yy, yrs, ddu) -> float:
     return float(roc_auc_score(yy[m], year_rank(score[m], yrs[m])))
 
 
-def shift_null(args) -> int:
+def load_features(args):
+    """(names, X) of the features file, with the --deep cell features appended when given."""
     f = np.load(args.features)
+    names, x = list(f["names"]), f["X"]
+    if getattr(args, "deep", None):
+        d = np.load(args.deep)
+        assert list(d["cells"]) == list(f["cells"]) and list(d["days"]) == list(f["days"])
+        names, x = names + list(d["names"]), np.concatenate([x, d["X"]], axis=-1)
+    return f, names, x
+
+
+def shift_null(args) -> int:
+    f, names, xall = load_features(args)
     lab = np.load(args.labels / "labels.npz")
-    names = list(f["names"])
     days = np.array([dt.date.fromisoformat(d) for d in lab["days"]])
     tr = np.where(lab["split"] == "train")[0]
-    X0 = f["X"][:, tr].copy()
+    X0 = xall[:, tr].copy()
     dd = days[tr]
     yr = np.array([d.year for d in dd])
     C, Dt, nF = X0.shape
-    gcols = [names.index(n) for n in Z + STRAIN + SCATTER + ["n_gnss"]]
+    gcols = [names.index(n) for n in Z + STRAIN + SCATTER + ["n_gnss"]] + \
+        [j for j, n in enumerate(names) if n.startswith("pc")]
+    null_models = ("gnss", "both") + (("deep",) if args.deep else ())
     y = lab["y_main"][:, tr].reshape(-1)
     day_idx = np.tile(np.arange(Dt), C)
     rng = np.random.default_rng(20261128)
-    out = {"real": {}, "null": {"gnss": [], "both": []}}
+    out = {"real": {}, "null": {m: [] for m in null_models}}
     for run in range(args.shift_null + 1):
         X = X0.copy()
         if run > 0:
@@ -113,15 +130,15 @@ def shift_null(args) -> int:
         flat = X.reshape(-1, nF)
         ok = np.all(np.isfinite(flat[:, [names.index(n) for n in Z + RIVALS]]), axis=1) & (y >= 0)
         yy, did = y[ok].astype(int), day_idx[ok]
-        for model in ("gnss", "both"):
+        for model in null_models:
             a = loyo_auc(design(flat[ok], names, model), yy, yr[did], dd[did])
             if run == 0:
                 out["real"][model] = round(a, 3)
             else:
                 out["null"][model].append(round(a, 3))
         print(f"run {run}: " + (json.dumps(out["real"]) if run == 0 else
-                                f"gnss {out['null']['gnss'][-1]} both {out['null']['both'][-1]}"), flush=True)
-    for model in ("gnss", "both"):
+                                " ".join(f"{m} {out['null'][m][-1]}" for m in null_models)), flush=True)
+    for model in null_models:
         v = np.array(out["null"][model])
         out[model + "_null_mean"] = round(float(v.mean()), 3)
         out[model + "_null_p95"] = round(float(np.quantile(v, 0.95)), 3)
@@ -139,6 +156,7 @@ def main(argv=None) -> int:
     ap.add_argument("--features", type=Path, default=Path("data/features/features.npz"))
     ap.add_argument("--labels", type=Path, default=Path("data/labels"))
     ap.add_argument("--out", type=Path, default=Path("runs/dev_loyo"))
+    ap.add_argument("--deep", type=Path, help="cell features of the pretrained encoder (deep/embed.py)")
     ap.add_argument("--shift-null", type=int, default=0, metavar="N",
                     help="time-slide null instead: N runs, each shifting every cell's GNSS features circularly "
                          "in time by its own random offset of at least a year (rivals and labels unchanged); "
@@ -147,14 +165,13 @@ def main(argv=None) -> int:
     if args.shift_null:
         return shift_null(args)
 
-    f = np.load(args.features)
+    f, names, xall = load_features(args)
     lab = np.load(args.labels / "labels.npz")
     assert list(f["cells"]) == list(lab["cells"]) and list(f["days"]) == list(lab["days"])
-    names = list(f["names"])
     days = np.array([dt.date.fromisoformat(d) for d in lab["days"]])
     split = lab["split"]
     tr = np.where(split == "train")[0]
-    X = f["X"][:, tr]                                                   # C x Dt x F
+    X = xall[:, tr]                                                     # C x Dt x F
     dd = days[tr]
     yr = np.array([d.year for d in dd])
     C, Dt, nF = X.shape
@@ -171,7 +188,7 @@ def main(argv=None) -> int:
         use = ok & (y >= 0)
         yy, yrs, cid, did = y[use].astype(int), yr[day_idx[use]], cell_idx[use], day_idx[use]
         res = {"positives": int(yy.sum()), "cell_days": int(use.sum())}
-        for model in MODELS:
+        for model in list(MODELS) + (["deep"] if args.deep else []):
             D = design(flat[use], names, model)
             score = np.full(len(yy), np.nan)
             fold_auc = {}
