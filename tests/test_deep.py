@@ -84,3 +84,41 @@ def test_model_shapes_and_loss():
 
 def test_pretrain_refuses_validation_years(tmp_path):
     assert pretrain.main(["--out", str(tmp_path), "--last-end", "2014-01-01"]) == 2
+
+
+def test_fold_exclusion_drops_every_window_touching_the_fold():
+    pos, step, lat, lon, lsc = _arrays()
+    arr = D.station_arrays(pos, step, lat, lon, lsc)
+    a, b = 1000, 1100
+    pairs = pretrain.build_pairs(arr, [3], 900, 1250, excluded=(a, b))
+    ends = [t for _, t in pairs]
+    assert ends and all(t < a or t - D.WINDOW + 1 > b for t in ends)
+    assert any(t < a for t in ends) and any(t > b for t in ends)
+
+
+def test_recon_error_uses_no_later_day():
+    from gnss_forecasting.deep import recon
+    pos, step, lat, lon, lsc = _arrays()
+    arr = D.station_arrays(pos, step, lat, lon, lsc)
+    nb_idx, nb_geom = D.neighbours(lat, lon)
+    t = 1100
+    model = Pretrainer(D.n_input_channels(), d_model=16, n_layers=1, n_heads=2, dropout=0.0).eval()
+    e1 = recon.errors(model, arr, nb_idx, nb_geom, [(3, t)], "cpu", 8, 0)
+    later = pos.copy()
+    later[:, t + 1:] += 100.0
+    arr2 = D.station_arrays(later, step, lat, lon, lsc)
+    e2 = recon.errors(model, arr2, nb_idx, nb_geom, [(3, t)], "cpu", 8, 0)
+    assert np.isfinite(e1[0]) and e1[0] == e2[0]
+    ds = recon.Last(arr, nb_idx, nb_geom, [(3, t)])
+    x, _, w, _ = ds[0]
+    assert (x[D.N_STATION_CH, -recon.RECON_DAYS:] == 1).all() and (x[D.N_STATION_CH, :-recon.RECON_DAYS] == 0).all()
+    assert w[:-recon.RECON_DAYS].sum() == 0
+
+
+def test_normal_plan_has_a_shared_model_and_a_fine_tune_per_area_and_fold(tmp_path):
+    from gnss_forecasting.deep import normal_runs
+    runs = normal_runs.plan(["west", "eaf"], tmp_path, tmp_path / "c.npz", tmp_path / "s.npz", 2)
+    assert len(runs) == 5 * 3
+    ft = [r for r in runs if r["name"] == "west" and r["fold"] == 2011][0]
+    assert "--init" in ft["args"] and str(tmp_path / "2011" / "shared" / "best.pt") in ft["args"]
+    assert ft["args"][ft["args"].index("--exclude-year") + 1] == "2011"

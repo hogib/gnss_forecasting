@@ -7,6 +7,12 @@ Only windows whose last day falls in the train years are used (they hold no day 
 a later end is refused. HOLDOUT_SHARE of the stations are never trained on: their windows give the holdout
 loss, next to the loss of predicting zero displacement on the same windows (the floor to beat).
 
+Normal-data folds (deep/normal_runs.py): --exclude-year Y drops every window that shares a day with
+[Y-01-01 - (WINDOW - 1) days, Y-12-31], so no day of a window scored in year Y is trained on. --area NAME trains
+only on the stations of that area (areas.py) and measures the holdout loss on the held-out stations of the area.
+--init CKPT starts from a checkpoint and evaluates it before the first step; best.pt is then the better of the
+starting model and the fine-tuned one on the area's holdout, and provenance.json says which.
+
 Logs, line-buffered to OUT/train.log and stdout, every --log-every steps: step, training loss, learning rate,
 steps/s, ETA; every --eval-every steps the holdout loss. Writes OUT/last.pt and OUT/best.pt (lowest holdout
 loss; model state, config, step) and OUT/provenance.json (argv, parameters, commit, versions, input hashes,
@@ -31,6 +37,7 @@ from torch.utils.data import DataLoader, Dataset, RandomSampler
 
 from .. import protocol as P
 from ..fetch_kenv import git_commit, sha256
+from ..areas import area_of
 from . import data as D
 from .model import Pretrainer, masked_mse
 
@@ -55,8 +62,11 @@ class Windows(Dataset):
         return torch.from_numpy(x), torch.from_numpy(y), torch.from_numpy(w)
 
 
-def build_pairs(arr, stations_ok, first: int, last: int):
-    return [(i, t) for i in stations_ok for t in range(first, last + 1) if D.window_ok(arr, i, t)]
+def build_pairs(arr, stations_ok, first: int, last: int, excluded=None):
+    """excluded: (a, b) day indices; a window ending on t is dropped when [t - WINDOW + 1, t] meets [a, b]."""
+    def keep(t):
+        return excluded is None or t < excluded[0] or t - D.WINDOW + 1 > excluded[1]
+    return [(i, t) for i in stations_ok for t in range(first, last + 1) if keep(t) and D.window_ok(arr, i, t)]
 
 
 def main(argv=None) -> int:
@@ -80,6 +90,10 @@ def main(argv=None) -> int:
     ap.add_argument("--log-every", type=int, default=50)
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--holdout-share", type=float, default=HOLDOUT_SHARE)
+    ap.add_argument("--exclude-year", type=int, help="train-year fold to leave out (with its WINDOW-1 days before)")
+    ap.add_argument("--area", help="train and evaluate on this area's stations only (areas.py)")
+    ap.add_argument("--init", type=Path, help="checkpoint to start from")
     args = ap.parse_args(argv)
 
     last_end = dt.date.fromisoformat(args.last_end)
@@ -104,11 +118,21 @@ def main(argv=None) -> int:
     arr = D.station_arrays(cube["pos"], cube["step"], cube["lat"], cube["lon"], sc["lsc"])
     nb_idx, nb_geom = D.neighbours(cube["lat"], cube["lon"])
     s = len(cube["stations"])
-    hold = set(rng.choice(s, size=max(1, round(HOLDOUT_SHARE * s)), replace=False).tolist())
+    hold = set(rng.choice(s, size=max(1, round(args.holdout_share * s)), replace=False).tolist())
     first = days.index(dt.date.fromisoformat(args.first_end))
     last = days.index(last_end)
-    train_pairs = build_pairs(arr, [i for i in range(s) if i not in hold], first, last)
-    hold_pairs = build_pairs(arr, sorted(hold), first, last)
+    excluded = None
+    if args.exclude_year is not None:
+        a = days.index(dt.date(args.exclude_year, 1, 1)) - (D.WINDOW - 1)
+        b = days.index(dt.date(args.exclude_year, 12, 31))
+        excluded = (a, b)
+        log(f"fold {args.exclude_year}: windows meeting days {days[max(a, 0)]} .. {days[b]} are left out")
+    pool = list(range(s))
+    if args.area:
+        pool = [i for i in pool if area_of(float(cube["lat"][i]), float(cube["lon"][i])) == args.area]
+        log(f"area {args.area}: {len(pool)} stations, {len([i for i in pool if i in hold])} of them held out")
+    train_pairs = build_pairs(arr, [i for i in pool if i not in hold], first, last, excluded)
+    hold_pairs = build_pairs(arr, sorted(i for i in pool if i in hold), first, last, excluded)
     log(f"{s} stations ({len(hold)} held out), {len(train_pairs)} train windows, {len(hold_pairs)} holdout windows")
     if not train_pairs or not hold_pairs:
         log("no window qualifies")
@@ -124,7 +148,13 @@ def main(argv=None) -> int:
     eval_loader = DataLoader(eval_ds, batch_size=args.batch, num_workers=args.workers)
 
     in_ch = D.n_input_channels()
-    model = Pretrainer(in_ch, args.d_model, args.layers, args.heads, args.dropout).to(args.device)
+    model = Pretrainer(in_ch, args.d_model, args.layers, args.heads, args.dropout)
+    init_step = None
+    if args.init:
+        ck = torch.load(args.init, map_location="cpu", weights_only=False)
+        model.load_state_dict(ck["model"])
+        init_step = ck["step"]
+    model.to(args.device)
     n_params = sum(p.numel() for p in model.parameters())
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
@@ -152,6 +182,16 @@ def main(argv=None) -> int:
               "neighbour_km": D.NEIGHBOUR_KM, "mask_share": D.MASK_SHARE, "spans": [D.SPAN_MIN, D.SPAN_MAX]}
     log(f"model {n_params} parameters, config {json.dumps(config)}")
     best, t0, run_loss, run_n, ev = float("inf"), time.time(), 0.0, 0, (float("nan"), float("nan"))
+    best_step, init_loss = None, None
+    if args.init:
+        ev = evaluate()
+        init_loss = best = ev[0]
+        best_step = 0
+        log(f"step 0 (from {args.init}) holdout loss {ev[0]:.4f} (zero-displacement floor {ev[1]:.4f})")
+        state = {"model": model.state_dict(), "config": config, "step": 0, "holdout_loss": ev[0],
+                 "from": str(args.init)}
+        torch.save(state, args.out / "best.pt.tmp")
+        os.replace(args.out / "best.pt.tmp", args.out / "best.pt")
     for step, (x, y, w) in enumerate(loader):
         for g in opt.param_groups:
             g["lr"] = lr_at(step)
@@ -176,7 +216,7 @@ def main(argv=None) -> int:
             torch.save(state, args.out / "last.pt.tmp")
             os.replace(args.out / "last.pt.tmp", args.out / "last.pt")
             if ev[0] < best:
-                best = ev[0]
+                best, best_step = ev[0], done
                 torch.save(state, args.out / "best.pt.tmp")
                 os.replace(args.out / "best.pt.tmp", args.out / "best.pt")
     prov = {"tool": "gnss_forecasting.deep.pretrain", "argv": sys.argv, "commit": git_commit(),
@@ -185,7 +225,10 @@ def main(argv=None) -> int:
             "inputs": {"cube": sha256(args.cube), "scatter": sha256(args.scatter)},
             "held_out_stations": sorted(cube["stations"][sorted(hold)].tolist()),
             "windows": {"train": len(train_pairs), "holdout": len(hold_pairs), "eval": len(eval_pairs)},
-            "final_holdout_loss": ev[0], "zero_floor": ev[1], "best_holdout_loss": best,
+            "final_holdout_loss": ev[0], "zero_floor": ev[1], "best_holdout_loss": best, "best_step": best_step,
+            "init": {"checkpoint": str(args.init), "step": init_step, "holdout_loss": init_loss,
+                     "improved": best_step not in (None, 0)} if args.init else None,
+            "fold_excluded_year": args.exclude_year, "area": args.area,
             "written_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
     (args.out / "provenance.json").write_text(json.dumps(prov, indent=2, default=str))
     log(f"done: best holdout loss {best:.4f}, zero floor {ev[1]:.4f}")
