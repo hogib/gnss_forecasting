@@ -36,7 +36,8 @@ blocked spans (every M >= GUARD_MAG within GUARD_KM: STACK_DAYS before to min(GK
 M >= MIN_MAG within NEAR_KM, the event itself included: the STACK_DAYS before it); an event with no admissible
 window in a configuration sits that configuration out. Paired stations: an event's station set is fixed, the
 stations within STACK_KM whose st is defined on the real day and on the jitter-0 day of every admissible year
-shift. Two-sided p = (1 + #{|S0 - mean S0| >= |S - mean S0|}) / (1 + configurations). Only 4 year shifts are
+shift (second version; third version below). Two-sided p = (1 + #{|S0 - mean S0| >= |S - mean S0|}) /
+(1 + configurations). Only 4 year shifts are
 independent; the jitter adds resolution, not independence, so the placebo check decides whether p is usable.
 
 Placebo check: N_PLACEBO fake event lists, each the real list moved by one common cyclic offset of days (offsets
@@ -45,6 +46,12 @@ dropped; each goes through the same test. The test of an area and measure counts
 placebo p < 0.05 is at most the binomial 97.5% point for N_PLACEBO draws at 0.05. Holm over the eligible areas x
 measures; a result is read only where calibrated. The M >= 5 subset and the distance bins (0-NEAR_KM,
 NEAR_KM-STACK_KM) are reported, not tested.
+
+Third version (2026-11-29, chosen by the user as option A after the second version's results had been seen, and
+declared here before it was run): the full pairing cost most events (a station needed data in all five train
+years), so a station now joins an event's set when its st is defined on the real day and on the jitter-0 day of
+at least MIN_SHIFTS admissible year shifts (all of them when fewer are admissible). In each configuration the
+stations of the set without a value that day are skipped. Everything else is unchanged.
 
 Writes OUT/summary.json (counts, S, p, Holm, placebo rates, eligibility, provenance), OUT/curves.csv (mean curve
 and null band per lag), OUT/placebo.csv, OUT/events.csv and OUT/areas.json. Exits 1 when no area is eligible.
@@ -89,6 +96,7 @@ N_PLACEBO = 200
 PLACEBO_GAP = 60
 PLACEBO_SEED = 20261129
 SUBSET_MAG = 5.0
+MIN_SHIFTS = 2
 
 
 def read_catalog(path: Path) -> list[dict]:
@@ -222,8 +230,9 @@ def event_test(st, days: Days, stations, cblocked, d: dt.date):
     if not ok0.any() or not (0 <= di < days.n):
         return None
     keep = stations[np.isfinite(st[stations, di])]
-    for b in np.array(base)[ok0]:
-        keep = keep[np.isfinite(st[keep, b])]
+    shifts = np.array(base)[ok0]
+    have = np.isfinite(st[np.ix_(keep, shifts)]).sum(axis=1)
+    keep = keep[have >= min(MIN_SHIFTS, len(shifts))]
     if len(keep) == 0:
         return None
     idx = (np.array(base)[:, None] + JIT[None, :]).reshape(-1)
@@ -415,7 +424,8 @@ def main(argv=None) -> int:
                "constants": {k: globals()[k] for k in ("MIN_MAG", "STACK_DAYS", "STACK_KM", "NEAR_KM", "COVER_DAYS",
                                                          "GUARD_MAG", "GUARD_KM", "GUARD_DAYS", "LATE", "EARLY",
                                                          "MIN_COVERED_EVENTS", "MIN_LAGS", "NULL_JITTER", "N_YEARS",
-                                                         "N_PLACEBO", "PLACEBO_GAP", "PLACEBO_SEED", "SUBSET_MAG")},
+                                                         "N_PLACEBO", "PLACEBO_GAP", "PLACEBO_SEED", "SUBSET_MAG",
+                                                         "MIN_SHIFTS")},
                "written_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
     tmp = args.out / "summary.json.tmp"
     tmp.write_text(json.dumps(summary, indent=2))
