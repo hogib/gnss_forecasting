@@ -13,3 +13,6 @@ wheels/
 data/
 logs/
 runs/
+
+# Private working aids (AI-drafted, not published)
+lab_report/
