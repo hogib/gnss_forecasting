@@ -19,8 +19,24 @@ over ETAS per event-window, sum O (log p_model - log p_ETAS) / sum N, leaving on
 from the fit the issue days within HORIZON_DAYS of that year, as score.py does.
 
 Any factor common to all cells of a window (the AFAD magnitude changes) cancels from the shares. ETAS itself
-was fitted on all five train years; it is the offset, not part of what is learned. Nothing here reads
-validation or test days.
+was fitted on all five train years; it is the offset, not part of what is learned. Without --validation
+nothing here reads validation or test days.
+
+Validation (--validation; the user's go of 2026-12-01; procedure written that day before it was run).
+
+    uv run python -m gnss_forecasting.etas_contrast --validation --etas data/etas_labels/m35_mask_2009_2015 \
+        --out runs/etas_contrast_val
+
+The labels of 2014-2015 are the train-year ETAS fit run forward (nothing refitted). Each model is fitted once
+on all train issue days, with the standardisation of the train rows, and scored on the validation issue days:
+gain over ETAS per event-window, overall and per year. Judged: rivals + GNSS against rivals. It passes when
+the gain of `both` minus the gain of `rivals` is positive and above the 95th percentile of protocol.NULL_RUNS
+time-slide nulls; each null shifts every cell's GNSS features circularly over the development issue days
+(train and validation) by its own random offset of at least a year, refits on train and scores validation.
+Reported, not judged: GNSS alone, the rivals alone. It is scored once: an existing validation.json is never
+overwritten. This is not the primary comparison of protocol.py (M >= 5, ROC AUC), which stays unscored; it
+does read validation-year GNSS features against validation-year M >= 3.5 outcomes before that score exists.
+Nothing reads the test years.
 """
 
 from __future__ import annotations
@@ -30,6 +46,7 @@ import datetime as dt
 import json
 import platform
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -128,6 +145,118 @@ def prepare(X, names, O, E):
     return flat, O[cid, did], np.log(E[cid, did]), did, cid
 
 
+def split_gain(flat, names, O, off, did, is_val_day, years, models=MODELS):
+    """Each model fitted on the train rows and scored on the validation rows.
+
+    Args:
+        flat, O, off, did: Rows of cell-windows from prepare (sorted by issue day index did).
+        is_val_day: Per issue day, True for validation.
+        years: Per issue day, its calendar year.
+
+    Returns:
+        {model: {gain_per_event, by_year, events, converged}}.
+    """
+    te = is_val_day[did]
+    tr = ~te
+    gtr, gte = Groups(did[tr]), Groups(did[te])
+    lp_0 = log_shares(off[te], None, None, gte)
+    yr = years[did[te]]
+    out = {}
+    for model in models:
+        D = design(flat, names, model)
+        mu, sd = D[tr].mean(0), D[tr].std(0)
+        sd[sd == 0] = 1.0
+        Ds = (D - mu) / sd
+        beta, ok = fit(off[tr], Ds[tr], O[tr], gtr)
+        g = O[te] * (log_shares(off[te], Ds[te], beta, gte) - lp_0)
+        n = O[te].sum()
+        out[model] = {"gain_per_event": float(g.sum() / n), "events": float(n), "converged": ok,
+                      "by_year": {str(int(y)): float(g[yr == y].sum() / max(O[te][yr == y].sum(), 1))
+                                  for y in np.unique(yr)}}
+    return out
+
+
+def validation(args) -> int:
+    name = "validation.json"
+    if (args.out / name).exists():
+        print(f"{args.out / name} exists: validation is scored once", file=sys.stderr)
+        return 1
+    f = np.load(args.features)
+    names, xall = list(f["names"]), f["X"]
+    lab = np.load(args.labels / "labels.npz")
+    assert list(f["cells"]) == list(lab["cells"]) and list(f["days"]) == list(lab["days"])
+    days = np.array([dt.date.fromisoformat(d) for d in lab["days"]])
+    dev = np.where((lab["split"] == "train") | (lab["split"] == "val"))[0]
+    dd = days[dev]
+    assert dd.max() + dt.timedelta(days=P.HORIZON_DAYS + 1) <= P.TEST_START, "a window reaches the test years"
+    is_val = lab["split"][dev] == "val"
+    years = np.array([d.year for d in dd])
+
+    etas = np.load(args.etas / "labels.npz")
+    e_cells, g_cells = list(etas["cells"]), list(f["cells"])
+    both_cells = [c for c in g_cells if c in e_cells]
+    gi = np.array([g_cells.index(c) for c in both_cells])
+    ei = np.array([e_cells.index(c) for c in both_cells])
+    X0 = xall[gi][:, dev]
+    Ow, Ew = window_counts({k: etas[k][ei] if etas[k].ndim == 2 and k != "days" else etas[k]
+                            for k in etas.files}, list(dd))
+    C, Dd, _ = X0.shape
+    print(f"{C} cells; {int((~is_val).sum())} train and {int(is_val.sum())} validation issue days; "
+          f"{int(Ow[:, ~is_val].sum())} train and {int(Ow[:, is_val].sum())} validation event-windows over "
+          f"kept cell-days; {args.null_runs} null runs", flush=True)
+
+    gcols = [names.index(n) for n in Z + STRAIN + SCATTER + ["n_gnss"]]
+    rng = np.random.default_rng(20261201)
+    out = {"cells": C, "train_issue_days": int((~is_val).sum()), "val_issue_days": int(is_val.sum()),
+           "null": {m: [] for m in ("gnss", "both")}}
+    t0 = time.time()
+    for run in range(args.null_runs + 1):
+        X = X0
+        if run > 0:
+            X = X0.copy()
+            for c in range(C):
+                X[c][:, gcols] = np.roll(X0[c][:, gcols], int(rng.integers(365, Dd - 365)), axis=0)
+        flat, O, off, did, _ = prepare(X, names, Ow, Ew)
+        res = split_gain(flat, names, O, off, did, is_val, years, MODELS if run == 0 else ("gnss", "both"))
+        if run == 0:
+            out["models"] = res
+            out["rows_train"], out["rows_val"] = int((~is_val[did]).sum()), int(is_val[did].sum())
+            print(json.dumps(res, indent=1), flush=True)
+        else:
+            for m in ("gnss", "both"):
+                out["null"][m].append(res[m]["gain_per_event"])
+            el = time.time() - t0
+            print(f"null run {run}/{args.null_runs}: " + " ".join(f"{m} {res[m]['gain_per_event']:+.4f}"
+                                                                  for m in ("gnss", "both"))
+                  + f"  {el / (run + 1):.1f} s/run  ETA {el / (run + 1) * (args.null_runs - run):.0f} s", flush=True)
+    riv = out["models"]["rivals"]["gain_per_event"]
+    out["both_minus_rivals"] = out["models"]["both"]["gain_per_event"] - riv
+    if args.null_runs:
+        diff = np.array(out["null"]["both"]) - riv
+        out["both_minus_rivals_null_mean"] = float(diff.mean())
+        out["both_minus_rivals_null_p95"] = float(np.quantile(diff, 0.95))
+        out["share_null_ge_real"] = float((diff >= out["both_minus_rivals"]).mean())
+        out["gnss_null_p95"] = float(np.quantile(out["null"]["gnss"], 0.95))
+        out["passes"] = bool(out["both_minus_rivals"] > 0
+                             and out["both_minus_rivals"] > out["both_minus_rivals_null_p95"])
+    args.out.mkdir(parents=True, exist_ok=True)
+    out.update(tool="gnss_forecasting.etas_contrast --validation", argv=sys.argv, commit=git_commit(),
+               seed=20261201, penalty=PENALTY, null_runs=args.null_runs,
+               versions={"python": platform.python_version(), "numpy": np.__version__},
+               inputs={str(args.features): sha256(args.features),
+                       "labels.npz": sha256(args.labels / "labels.npz"),
+                       "etas labels.npz": sha256(args.etas / "labels.npz")},
+               written_utc=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"))
+    tmp = args.out / (name + ".tmp")
+    tmp.write_text(json.dumps(out, indent=2))
+    tmp.replace(args.out / name)
+    if out["models"]["rivals"]["events"] == 0:
+        print("no events in any validation window", file=sys.stderr)
+        return 1
+    print(json.dumps({k: v for k, v in out.items() if k not in ("null", "argv", "models")}, indent=1))
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--features", type=Path, default=Path("data/features/features.npz"))
@@ -137,7 +266,12 @@ def main(argv=None) -> int:
     ap.add_argument("--shift-null", type=int, default=0, metavar="N",
                     help="N time-slide runs: every cell's GNSS features shifted circularly over the train issue "
                          "days by its own random offset of at least a year (rivals and labels unchanged)")
+    ap.add_argument("--validation", action="store_true",
+                    help="fit on the train issue days and score the validation ones once (see the docstring)")
+    ap.add_argument("--null-runs", type=int, default=P.NULL_RUNS, help="time-slide nulls of --validation")
     args = ap.parse_args(argv)
+    if args.validation:
+        return validation(args)
 
     f = np.load(args.features)
     names, xall = list(f["names"]), f["X"]

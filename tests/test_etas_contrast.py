@@ -38,3 +38,23 @@ def test_window_is_the_14_days_after_the_issue_day():
     etas["keep"][0, 1] = False
     O, E = window_counts(etas, [dt.date(2009, 1, 1)])
     assert O[0, 0] == 1 and E[0, 0] == 13
+
+
+def test_split_gain_finds_a_planted_rival_signal_and_none_in_noise():
+    from gnss_forecasting.etas_contrast import split_gain
+    from gnss_forecasting.score import RIVALS, SCATTER, STRAIN, Z
+    rng = np.random.default_rng(1)
+    names = Z + STRAIN + ["n_gnss"] + SCATTER + RIVALS
+    n_days, n_cells = 120, 30
+    did = np.repeat(np.arange(n_days), n_cells)
+    flat = rng.normal(size=(len(did), len(names)))
+    off = rng.normal(size=len(did))
+    eta = off + 0.8 * flat[:, names.index("rate")]
+    O = np.concatenate([rng.multinomial(40, np.exp(e - e.max()) / np.exp(e - e.max()).sum())
+                        for e in eta.reshape(n_days, n_cells)]).astype(float)
+    is_val = np.arange(n_days) >= 80
+    years = np.where(is_val, 2014, 2010)
+    res = split_gain(flat, names, O, off, did, is_val, years)
+    assert res["rivals"]["gain_per_event"] > 0.15 and res["rivals"]["events"] == 40 * 40
+    assert abs(res["gnss"]["gain_per_event"]) < 0.03
+    assert list(res["both"]["by_year"]) == ["2014"]
