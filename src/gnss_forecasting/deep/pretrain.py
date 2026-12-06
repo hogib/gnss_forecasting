@@ -13,6 +13,10 @@ only on the stations of that area (areas.py) and measures the holdout loss on th
 --init CKPT starts from a checkpoint and evaluates it before the first step; best.pt is then the better of the
 starting model and the fine-tuned one on the area's holdout, and provenance.json says which.
 
+--arch lstm trains the bidirectional LSTM of model.py on the same task. --quiet keeps only quiet windows
+(deep/quiet.py: no M >= 4 within 100 km in the window or the 30 days after, no M >= 5 within 100 km from a year
+before), for training and for the holdout loss, so the model learns from days with no earthquake near.
+
 Logs, line-buffered to OUT/train.log and stdout, every --log-every steps: step, training loss, learning rate,
 steps/s, ETA; every --eval-every steps the holdout loss. Writes OUT/last.pt and OUT/best.pt (lowest holdout
 loss; model state, config, step) and OUT/provenance.json (argv, parameters, commit, versions, input hashes,
@@ -39,7 +43,8 @@ from .. import protocol as P
 from ..fetch_kenv import git_commit, sha256
 from ..areas import area_of
 from . import data as D
-from .model import Pretrainer, masked_mse
+from .model import make, masked_mse
+from .quiet import BIG_BEFORE, BIG_MAG, QUIET_AFTER, QUIET_KM, QUIET_MAG, quiet_windows
 
 HOLDOUT_SHARE = 0.1
 EVAL_WINDOWS = 4096
@@ -94,6 +99,9 @@ def main(argv=None) -> int:
     ap.add_argument("--exclude-year", type=int, help="train-year fold to leave out (with its WINDOW-1 days before)")
     ap.add_argument("--area", help="train and evaluate on this area's stations only (areas.py)")
     ap.add_argument("--init", type=Path, help="checkpoint to start from")
+    ap.add_argument("--arch", choices=("transformer", "lstm"), default="transformer")
+    ap.add_argument("--quiet", action="store_true", help="train and evaluate on quiet windows only (quiet.py)")
+    ap.add_argument("--catalog", type=Path, default=Path("data/catalog/emsc_m3.csv"), help="for --quiet")
     args = ap.parse_args(argv)
 
     last_end = dt.date.fromisoformat(args.last_end)
@@ -133,6 +141,15 @@ def main(argv=None) -> int:
         log(f"area {args.area}: {len(pool)} stations, {len([i for i in pool if i in hold])} of them held out")
     train_pairs = build_pairs(arr, [i for i in pool if i not in hold], first, last, excluded)
     hold_pairs = build_pairs(arr, sorted(i for i in pool if i in hold), first, last, excluded)
+    n_all = (len(train_pairs), len(hold_pairs))
+    if args.quiet:
+        from ..stack import read_catalog
+        n_known = sum(d < P.VAL_START for d in days)
+        q = quiet_windows(read_catalog(args.catalog), cube["lat"], cube["lon"], days, D.WINDOW, n_known)
+        train_pairs = [(i, t) for i, t in train_pairs if q[i, t]]
+        hold_pairs = [(i, t) for i, t in hold_pairs if q[i, t]]
+        log(f"quiet windows only: {len(train_pairs)} of {n_all[0]} train windows and {len(hold_pairs)} of "
+            f"{n_all[1]} holdout windows kept")
     log(f"{s} stations ({len(hold)} held out), {len(train_pairs)} train windows, {len(hold_pairs)} holdout windows")
     if not train_pairs or not hold_pairs:
         log("no window qualifies")
@@ -148,7 +165,10 @@ def main(argv=None) -> int:
     eval_loader = DataLoader(eval_ds, batch_size=args.batch, num_workers=args.workers)
 
     in_ch = D.n_input_channels()
-    model = Pretrainer(in_ch, args.d_model, args.layers, args.heads, args.dropout)
+    config = {"arch": args.arch, "in_ch": in_ch, "d_model": args.d_model, "layers": args.layers,
+              "heads": args.heads, "dropout": args.dropout, "window": D.WINDOW, "k_neighbours": D.K_NEIGHBOURS,
+              "neighbour_km": D.NEIGHBOUR_KM, "mask_share": D.MASK_SHARE, "spans": [D.SPAN_MIN, D.SPAN_MAX]}
+    model = make(config)
     init_step = None
     if args.init:
         ck = torch.load(args.init, map_location="cpu", weights_only=False)
@@ -177,9 +197,6 @@ def main(argv=None) -> int:
         model.train()
         return tot / max(n, 1), zero / max(n, 1)
 
-    config = {"in_ch": in_ch, "d_model": args.d_model, "layers": args.layers, "heads": args.heads,
-              "dropout": args.dropout, "window": D.WINDOW, "k_neighbours": D.K_NEIGHBOURS,
-              "neighbour_km": D.NEIGHBOUR_KM, "mask_share": D.MASK_SHARE, "spans": [D.SPAN_MIN, D.SPAN_MAX]}
     log(f"model {n_params} parameters, config {json.dumps(config)}")
     best, t0, run_loss, run_n, ev = float("inf"), time.time(), 0.0, 0, (float("nan"), float("nan"))
     best_step, init_loss = None, None
@@ -224,7 +241,11 @@ def main(argv=None) -> int:
             "parameters": vars(args) | {"device": args.device}, "config": config, "parameters_count": n_params,
             "inputs": {"cube": sha256(args.cube), "scatter": sha256(args.scatter)},
             "held_out_stations": sorted(cube["stations"][sorted(hold)].tolist()),
-            "windows": {"train": len(train_pairs), "holdout": len(hold_pairs), "eval": len(eval_pairs)},
+            "windows": {"train": len(train_pairs), "holdout": len(hold_pairs), "eval": len(eval_pairs),
+                        "train_before_quiet": n_all[0], "holdout_before_quiet": n_all[1]},
+            "quiet": {"km": QUIET_KM, "mag": QUIET_MAG, "after_days": QUIET_AFTER, "big_mag": BIG_MAG,
+                      "big_before_days": BIG_BEFORE, "catalog": str(args.catalog),
+                      "catalog_sha256": sha256(args.catalog)} if args.quiet else None,
             "final_holdout_loss": ev[0], "zero_floor": ev[1], "best_holdout_loss": best, "best_step": best_step,
             "init": {"checkpoint": str(args.init), "step": init_step, "holdout_loss": init_loss,
                      "improved": best_step not in (None, 0)} if args.init else None,

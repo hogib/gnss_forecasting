@@ -49,6 +49,33 @@ class Pretrainer(nn.Module):
         return torch.cat([h.mean(dim=1), h[:, -1]], dim=1)
 
 
+class LSTMPretrainer(nn.Module):
+    """Bidirectional LSTM over the days of the window with the same head, task and interface as Pretrainer.
+
+    Both directions stay inside the window, which never holds a day after its last day t.
+    """
+
+    def __init__(self, in_ch: int, d_model: int = 64, n_layers: int = 2, dropout: float = 0.1):
+        super().__init__()
+        self.inp = nn.Linear(in_ch, d_model)
+        self.lstm = nn.LSTM(d_model, d_model, n_layers, batch_first=True, bidirectional=True,
+                            dropout=dropout if n_layers > 1 else 0.0)
+        self.norm = nn.LayerNorm(2 * d_model)
+        self.head = nn.Linear(2 * d_model, 3)
+
+    def forward(self, x):
+        h, _ = self.lstm(self.inp(x.transpose(1, 2)))
+        return self.head(self.norm(h)).transpose(1, 2)           # (B, 3, L)
+
+
+def make(config: dict, dropout: float | None = None) -> nn.Module:
+    """The model of a checkpoint config; arch "transformer" (the default of older checkpoints) or "lstm"."""
+    dr = config["dropout"] if dropout is None else dropout
+    if config.get("arch", "transformer") == "lstm":
+        return LSTMPretrainer(config["in_ch"], config["d_model"], config["layers"], dr)
+    return Pretrainer(config["in_ch"], config["d_model"], config["layers"], config["heads"], dr)
+
+
 def masked_mse(pred, target, weight):
     """Mean squared error over the days with weight 1 (hidden and defined)."""
     w = weight[:, None, :]

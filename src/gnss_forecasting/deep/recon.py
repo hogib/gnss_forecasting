@@ -43,7 +43,7 @@ from .. import protocol as P
 from ..areas import area_of
 from ..fetch_kenv import git_commit, sha256
 from . import data as D
-from .model import Pretrainer
+from .model import make
 
 RECON_DAYS = 10
 RECON_MIN = 5
@@ -68,7 +68,7 @@ class Last(Dataset):
 def load(path: Path, device):
     ck = torch.load(path, map_location="cpu", weights_only=False)
     c = ck["config"]
-    m = Pretrainer(c["in_ch"], c["d_model"], c["layers"], c["heads"], 0.0)
+    m = make(c, dropout=0.0)
     m.load_state_dict(ck["model"])
     return m.to(device).eval(), {"path": str(path), "sha256": sha256(path), "step": ck["step"],
                                  "holdout_loss": ck.get("holdout_loss")}

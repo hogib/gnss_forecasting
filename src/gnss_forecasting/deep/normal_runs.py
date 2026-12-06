@@ -16,6 +16,9 @@ few covered events).
 Runs one after another; a run whose provenance.json exists and is not empty is skipped, so the driver can be
 restarted. Each run logs per step to its own OUT/<fold>/<name>/train.log; this driver logs to OUT/driver.log and
 writes OUT/plan.json (the runs, their arguments, the areas). Exits nonzero when a run fails.
+
+Quiet-data LSTM folds (2026-12-01): --no-areas --arch lstm --layers 2 --quiet trains one shared LSTM per fold on
+quiet windows only (deep/quiet.py), with no area fine-tunes; recon.py --normal then scores every day with them.
 """
 
 from __future__ import annotations
@@ -39,9 +42,9 @@ AREA_EVAL = 100
 FOLDS = list(range(P.DEV_START.year, P.VAL_START.year))
 
 
-def plan(areas: list[str], out: Path, cube: Path, scatter: Path, workers: int) -> list[dict]:
+def plan(areas: list[str], out: Path, cube: Path, scatter: Path, workers: int, extra=()) -> list[dict]:
     common = ["--cube", str(cube), "--scatter", str(scatter), "--holdout-share", str(HOLDOUT_SHARE),
-              "--workers", str(workers)]
+              "--workers", str(workers), *extra]
     runs = []
     for y in FOLDS:
         shared = out / str(y) / "shared"
@@ -60,7 +63,11 @@ def plan(areas: list[str], out: Path, cube: Path, scatter: Path, workers: int) -
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--areas", type=Path, required=True, help="areas.json of a stack run (its 'eligible' list)")
+    ap.add_argument("--areas", type=Path, help="areas.json of a stack run (its 'eligible' list)")
+    ap.add_argument("--no-areas", action="store_true", help="shared models only, no area fine-tunes")
+    ap.add_argument("--arch", choices=("transformer", "lstm"), default="transformer")
+    ap.add_argument("--layers", type=int)
+    ap.add_argument("--quiet", action="store_true", help="train on quiet windows only (deep/quiet.py)")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--cube", type=Path, default=Path("data/cube/cube.npz"))
     ap.add_argument("--scatter", type=Path, default=Path("data/cube/scatter.npz"))
@@ -68,8 +75,12 @@ def main(argv=None) -> int:
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
 
-    areas = json.loads(args.areas.read_text())["eligible"]
-    runs = plan(areas, args.out, args.cube, args.scatter, args.workers)
+    if args.no_areas == bool(args.areas):
+        ap.error("give exactly one of --areas and --no-areas")
+    areas = [] if args.no_areas else json.loads(args.areas.read_text())["eligible"]
+    extra = ["--arch", args.arch] + (["--layers", str(args.layers)] if args.layers else []) \
+        + (["--quiet"] if args.quiet else [])
+    runs = plan(areas, args.out, args.cube, args.scatter, args.workers, extra)
     if args.dry_run:
         for r in runs:
             print(f"{r['fold']} {r['name']:12s} " + " ".join(r["args"]))

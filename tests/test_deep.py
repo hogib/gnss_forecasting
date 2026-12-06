@@ -122,3 +122,32 @@ def test_normal_plan_has_a_shared_model_and_a_fine_tune_per_area_and_fold(tmp_pa
     ft = [r for r in runs if r["name"] == "west" and r["fold"] == 2011][0]
     assert "--init" in ft["args"] and str(tmp_path / "2011" / "shared" / "best.pt") in ft["args"]
     assert ft["args"][ft["args"].index("--exclude-year") + 1] == "2011"
+
+
+def test_lstm_has_the_same_interface_and_checkpoint_round_trip():
+    from gnss_forecasting.deep.model import LSTMPretrainer, make
+    cfg = {"arch": "lstm", "in_ch": D.n_input_channels(), "d_model": 16, "layers": 2, "heads": 4, "dropout": 0.1}
+    m = make(cfg, dropout=0.0).eval()
+    assert isinstance(m, LSTMPretrainer)
+    x = torch.randn(3, D.n_input_channels(), D.WINDOW)
+    assert m(x).shape == (3, 3, D.WINDOW)
+    m2 = make(cfg, dropout=0.0).eval()
+    m2.load_state_dict(m.state_dict())
+    assert torch.allclose(m(x), m2(x))
+    assert isinstance(make({k: v for k, v in cfg.items() if k != "arch"}), Pretrainer)
+
+
+def test_quiet_windows_exclude_days_around_events():
+    import datetime as dt
+    from gnss_forecasting.deep.quiet import BIG_BEFORE, QUIET_AFTER, quiet_windows
+    days = [dt.date(2009, 1, 1) + dt.timedelta(days=k) for k in range(1200)]
+    lat, lon = np.array([39.0, 39.0]), np.array([30.0, 40.0])        # the second station is far away
+    cat = [{"day": days[600], "mag": 4.2, "lat": 39.2, "lon": 30.1},
+           {"day": days[300], "mag": 5.3, "lat": 39.1, "lon": 29.9},
+           {"day": days[900], "mag": 3.9, "lat": 39.0, "lon": 30.0}]
+    w = 128
+    q = quiet_windows(cat, lat, lon, days, w, n_known=1200)
+    assert q[1, : 1200 - QUIET_AFTER].all() and not q[:, 1200 - QUIET_AFTER:].any()
+    assert not q[0, 600 - QUIET_AFTER: 600 + w].any()                 # the M4.2 in the window or just after it
+    assert not q[0, 300 - QUIET_AFTER: 300 + w + BIG_BEFORE].any()    # the M5.3 and the year after it
+    assert q[0, 300 + w + BIG_BEFORE + 200] and q[0, 880]             # an M3.9 does not count
