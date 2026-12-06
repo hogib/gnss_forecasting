@@ -281,6 +281,14 @@ def gnss_cell_days(pos, step, lat, lon, cells, lsc=None):
     return cell_gnss_features(anom, lat, lon, cells, zsc)
 
 
+def kept_stations(stations: list[str], drop: list[str]) -> np.ndarray:
+    """Indices of the stations not in drop; an unknown code in drop is an error."""
+    unknown = sorted(set(drop) - set(stations))
+    if unknown:
+        raise ValueError(f"not in the cube: {unknown}")
+    return np.array([i for i, s in enumerate(stations) if s not in set(drop)])
+
+
 def main(argv=None) -> int:
     from .labels import read_events
 
@@ -291,7 +299,12 @@ def main(argv=None) -> int:
     ap.add_argument("--emsc", type=Path, default=Path("data/catalog/emsc_m3.csv"))
     ap.add_argument("--events", type=Path, default=Path("catalog/events_m5_usgs.csv"))
     ap.add_argument("--out", type=Path, default=Path("data/features/features.npz"))
+    ap.add_argument("--drop-stations", nargs="*", default=[], metavar="CODE",
+                    help="GNSS stations left out of everything (cell features and every other station's common mode)")
     args = ap.parse_args(argv)
+    if args.out.exists() and args.drop_stations:
+        print(f"{args.out} exists: not overwritten", file=sys.stderr)
+        return 2
 
     cube = np.load(args.cube)
     cube_days = [dt.date.fromisoformat(d) for d in cube["days"]]
@@ -304,7 +317,8 @@ def main(argv=None) -> int:
 
     sc = np.load(args.scatter)
     assert list(sc["stations"]) == list(cube["stations"]) and list(sc["days"]) == list(cube["days"])
-    g = gnss_cell_days(cube["pos"], cube["step"], cube["lat"], cube["lon"], centres, sc["lsc"])
+    k = kept_stations(list(cube["stations"]), args.drop_stations)
+    g = gnss_cell_days(cube["pos"][k], cube["step"][k], cube["lat"][k], cube["lon"][k], centres, sc["lsc"][k])
     i0 = cube_days.index(issue_days[0])
     g = g[:, i0:i0 + len(issue_days)]
     m5 = [e for e in read_events(args.events) if e["time"].date() < P.TEST_START]
@@ -323,7 +337,7 @@ def main(argv=None) -> int:
             "versions": {"python": platform.python_version(), "numpy": np.__version__}, "parameters": params,
             "inputs": {str(p): sha256(p) for p in (args.cube, args.scatter, args.labels / "labels.npz", args.emsc,
                                                   args.events)},
-            "share_defined": cover,
+            "share_defined": cover, "dropped_stations": sorted(args.drop_stations),
             "written_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
     args.out.with_suffix(".provenance.json").write_text(json.dumps(prov, indent=2))
     print(json.dumps(cover, indent=1))

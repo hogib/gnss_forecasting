@@ -91,3 +91,11 @@ def test_scatter_rise_at_one_station_shows_and_network_rise_does_not():
     net = lsc + np.where(np.arange(pos.shape[1]) >= 1200, 0.5, 0.0)    # the whole network gets noisier
     zn = F.scatter_z(net, lat, lon)
     assert np.nanmax(np.abs(zn[:, :, 1210])) < 4
+
+
+def test_kept_stations_drops_the_named_codes_and_rejects_unknown_ones():
+    import pytest
+    assert list(F.kept_stations(["AAAA", "BAND", "CCCC"], ["BAND"])) == [0, 2]
+    assert list(F.kept_stations(["AAAA", "BAND"], [])) == [0, 1]
+    with pytest.raises(ValueError):
+        F.kept_stations(["AAAA"], ["ZZZZ"])
