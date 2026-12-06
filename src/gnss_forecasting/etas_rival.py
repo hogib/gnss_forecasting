@@ -1,7 +1,7 @@
 """An ETAS rival for the M >= 5 question, scored leave-one-year-out on the train years with time-slide nulls.
 
     uv run python -u -m gnss_forecasting.etas_rival --etas data/etas_labels/m35_mask --null-runs 200 \
-        --workers 6 --out runs/etas_rival/v1
+        --workers 6 --out runs/etas_rival/v2
 
 ETAS features of cell c on issue day d, from the vendored ETAS labels (etas_forecasting, AFAD M >= 3.5,
 fitted on 2009-2013; data/etas_labels/m35_mask/PROVENANCE.md). The labels give, per cell and day, the integral
@@ -11,23 +11,31 @@ up to the end of day d, as every other feature does; the mask of the labels is n
   etas_trig   log10(triggered expectation on day d + TRIG_FLOOR)
   etas_bg     log10(background expectation per day; constant in time in this fit)
 Two things are not out of fold. The ETAS parameters were fitted on all five train years, so the held-out year
-helped fit them. The background is a smoothed density of the fit's events, the held-out year and later years
-included, so etas_bg knows where events of the whole period lie. Both favour ETAS.
+helped fit them; this touches etas_trig through a handful of numbers. The background is a smoothed density of
+the fit's events, the held-out year, later years and the M >= 5 targets themselves included (a mainshock is
+mostly background), so etas_bg knows where the events of the whole period lie. Models with etas_bg are
+therefore an upper bound for ETAS, not a fair rival; the models with etas_trig alone are the fair ones (added
+on 2026-12-06 after run v1, which had only the etas_bg models, showed ETAS far above the rivals).
 
 Models (logistic, as score.py; the rivals and GNSS designs are score.design's):
-  rivals, etas (etas_trig, etas_bg), rivals_etas, both (rivals + GNSS), rivals_etas_gnss.
+  rivals, both (rivals + GNSS)
+  etas_trig, rivals_etas_trig, rivals_etas_trig_gnss          fair: the triggered term only
+  etas, rivals_etas, rivals_etas_gnss                         with etas_bg: an upper bound
 Rows: train issue days with a label, cells in both grids (446), and
-  gnss rows  the four GNSS z and the rivals defined, as score.py (all five models);
-  all rows   the rivals defined, GNSS not required (rivals, etas, rivals_etas), which keeps 2009.
+  gnss rows  the four GNSS z and the rivals defined, as score.py (all models);
+  all rows   the rivals defined, GNSS not required (the models without GNSS), which keeps 2009.
 Measure: pooled AUC with scores ranked within their held-out year, fold AUCs, as score.py; y_main (headline) and
 y_all.
 
 Nulls, y_main, gnss rows, NULL_RUNS runs with seeds (SEED, run):
   GNSS shift: every cell's GNSS columns shifted circularly over the train issue days by its own offset of at
-      least a year (score.py's null). Scored: rivals_etas_gnss and rivals_etas on the rows of the shifted data;
-      their difference against the real difference (does GNSS add to rivals + ETAS?).
-  ETAS shift: every cell's etas_trig shifted the same way (etas_bg is constant). Scored: etas and rivals_etas;
-      rivals_etas minus the real rivals against the real difference (do ETAS's dynamics add to the rivals?).
+      least a year (score.py's null). Scored on the rows of the shifted data: X_gnss and X for X in
+      rivals_etas_trig, rivals_etas; their difference against the real difference (does GNSS add to X?).
+      The shift moves where the z features are defined, hence which rows and positives are scored; the
+      difference is taken on the same rows, the plain AUC is not.
+  ETAS shift: every cell's etas_trig shifted the same way (etas_bg is constant). Scored: etas_trig,
+      rivals_etas_trig, etas, rivals_etas; rivals_etas_trig and rivals_etas minus the real rivals against the
+      real differences (do ETAS's dynamics add to the rivals?).
 Each is reported with the null mean, 95th percentile and the share of nulls at or above the real value.
 
 Reads nothing from the validation or test years: the ETAS labels must end before protocol.VAL_START. Writes
@@ -56,8 +64,11 @@ from .score import RIVALS, SCATTER, STRAIN, YEARS, Z, design, fold_table, loyo_s
 
 TRIG_FLOOR = 1e-6
 ETAS_NAMES = ["etas_trig", "etas_bg"]
-MODELS = ("rivals", "etas", "rivals_etas", "both", "rivals_etas_gnss")
-ALL_ROW_MODELS = ("rivals", "etas", "rivals_etas")
+MODELS = ("rivals", "both", "etas_trig", "rivals_etas_trig", "rivals_etas_trig_gnss", "etas", "rivals_etas",
+          "rivals_etas_gnss")
+ALL_ROW_MODELS = ("rivals", "etas_trig", "rivals_etas_trig", "etas", "rivals_etas")
+BASES = ("rivals_etas_trig", "rivals_etas")                        # GNSS is added to each under the GNSS shift
+ETAS_SHIFTED = ("etas_trig", "rivals_etas_trig", "etas", "rivals_etas")
 SEED = 20261206
 MIN_SHIFT = 365
 
@@ -84,15 +95,13 @@ def etas_features(etas, cells: list[str], issue_days: list[dt.date]) -> np.ndarr
 
 
 def model_design(flat: np.ndarray, names: list[str], model: str) -> np.ndarray:
-    """score.design plus the ETAS columns (named in names)."""
-    et = flat[:, [names.index(n) for n in ETAS_NAMES]]
-    if model == "etas":
+    """score.design plus the ETAS columns (named in names): etas_trig only for the *etas_trig* models."""
+    if "etas" not in model:
+        return design(flat, names, model)
+    et = flat[:, [names.index(n) for n in (["etas_trig"] if "etas_trig" in model else ETAS_NAMES)]]
+    if not model.startswith("rivals"):
         return et
-    if model == "rivals_etas":
-        return np.concatenate([design(flat, names, "rivals"), et], axis=1)
-    if model == "rivals_etas_gnss":
-        return np.concatenate([design(flat, names, "both"), et], axis=1)
-    return design(flat, names, model)
+    return np.concatenate([design(flat, names, "both" if model.endswith("_gnss") else "rivals"), et], axis=1)
 
 
 def shift_cells(x: np.ndarray, cols: list[int], rng: np.random.Generator) -> np.ndarray:
@@ -139,10 +148,10 @@ def _null_run(run: int) -> dict:
     rng = np.random.default_rng([SEED, run])
     xg = shift_cells(x, gcols, rng)
     xe = shift_cells(x, [ecol], rng)
-    g = evaluate(xg, y, names, dd, ("rivals_etas", "rivals_etas_gnss"))
-    e = evaluate(xe, y, names, dd, ("etas", "rivals_etas"))
-    return {"run": run, "gnss_shift": {m: g[m]["auc"] for m in ("rivals_etas", "rivals_etas_gnss")},
-            "etas_shift": {m: e[m]["auc"] for m in ("etas", "rivals_etas")}}
+    gm = [m for b in BASES for m in (b, b + "_gnss")]
+    g = evaluate(xg, y, names, dd, gm)
+    e = evaluate(xe, y, names, dd, ETAS_SHIFTED)
+    return {"run": run, "gnss_shift": {m: g[m]["auc"] for m in gm}, "etas_shift": {m: e[m]["auc"] for m in ETAS_SHIFTED}}
 
 
 def null_stats(null: list[float], real: float) -> dict:
@@ -209,25 +218,27 @@ def main(argv=None) -> int:
                      gcols=[names.index(n) for n in Z + STRAIN + SCATTER + ["n_gnss"]],
                      ecol=names.index("etas_trig"))
         t0 = time.time()
-        with ProcessPoolExecutor(args.workers, mp_context=mp.get_context("fork")) as ex:
-            for k, r in enumerate(ex.map(_null_run, range(1, args.null_runs + 1)), 1):
-                nulls.append(r)
-                el = time.time() - t0
-                log(f"null {k}/{args.null_runs}: gnss shift {json.dumps(r['gnss_shift'])} etas shift "
-                    f"{json.dumps(r['etas_shift'])} {el / k:.1f} s/run ETA {el / k * (args.null_runs - k) / 60:.1f} min")
-        g_diff = [r["gnss_shift"]["rivals_etas_gnss"] - r["gnss_shift"]["rivals_etas"] for r in nulls]
-        e_diff = [r["etas_shift"]["rivals_etas"] - real["rivals"]["auc"] for r in nulls]
-        summary["nulls"] = {
-            "gnss_shift": {"rivals_etas_gnss": null_stats([r["gnss_shift"]["rivals_etas_gnss"] for r in nulls],
-                                                          real["rivals_etas_gnss"]["auc"]),
-                           "gain_over_rivals_etas": null_stats(g_diff, real["rivals_etas_gnss"]["auc"]
-                                                               - real["rivals_etas"]["auc"])},
-            "etas_shift": {"etas": null_stats([r["etas_shift"]["etas"] for r in nulls], real["etas"]["auc"]),
-                           "rivals_etas": null_stats([r["etas_shift"]["rivals_etas"] for r in nulls],
-                                                     real["rivals_etas"]["auc"]),
-                           "gain_over_rivals": null_stats(e_diff, real["rivals_etas"]["auc"]
-                                                          - real["rivals"]["auc"])},
-            "runs": nulls}
+        ex = ProcessPoolExecutor(args.workers, mp_context=mp.get_context("fork")) if args.workers > 1 else None
+        results = ex.map(_null_run, range(1, args.null_runs + 1)) if ex else map(_null_run, range(1, args.null_runs + 1))
+        for k, r in enumerate(results, 1):
+            nulls.append(r)
+            el = time.time() - t0
+            log(f"null {k}/{args.null_runs}: gnss shift {json.dumps(r['gnss_shift'])} etas shift "
+                f"{json.dumps(r['etas_shift'])} {el / k:.1f} s/run ETA {el / k * (args.null_runs - k) / 60:.1f} min")
+        if ex:
+            ex.shutdown()
+        gs, es = {}, {}
+        for b in BASES:
+            g = b + "_gnss"
+            gs[g] = null_stats([r["gnss_shift"][g] for r in nulls], real[g]["auc"])
+            gs[g + "_minus_" + b] = null_stats([r["gnss_shift"][g] - r["gnss_shift"][b] for r in nulls],
+                                               real[g]["auc"] - real[b]["auc"])
+        for m in ETAS_SHIFTED:
+            es[m] = null_stats([r["etas_shift"][m] for r in nulls], real[m]["auc"])
+        for b in BASES:
+            es[b + "_minus_rivals"] = null_stats([r["etas_shift"][b] - real["rivals"]["auc"] for r in nulls],
+                                                 real[b]["auc"] - real["rivals"]["auc"])
+        summary["nulls"] = {"gnss_shift": gs, "etas_shift": es, "runs": nulls}
     summary.update(tool="gnss_forecasting.etas_rival", argv=sys.argv, commit=git_commit(),
                    parameters={"trig_floor": TRIG_FLOOR, "seed": SEED, "min_shift_days": MIN_SHIFT,
                                "null_runs": args.null_runs, "workers": args.workers},
