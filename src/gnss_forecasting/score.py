@@ -18,7 +18,13 @@ Measures, on the out-of-fold scores of each target (y_main headline, y_all):
   recall@{1,5,10}%    share of positive cell-days among the top 1 / 5 / 10 % of the year's cell-days
   event_top{5,10}     share of events whose cell is in the top 5 / 10 % of the cells scored on the day before
   event_median_rank   median of that day-before rank (0 = top, 1 = bottom)
-  fold_auc            AUC of each held-out year
+  fold_auc            AUC of each held-out year that has a positive among its scored cell-days
+  folds               cell-days and positives of each year among the rows scored (per target)
+  auc_years_with_positives   the pooled AUC without the rows of years that have no positive
+The GNSS z features need about nine months of a station's history (BASE_MIN residual days ending BASE_GAP
+days before the issue day, features.py), and most stations of the cube start in January 2009. In 2009 the
+z features are defined in 77 to 90 cells a day until September, and none of the 2009 target events falls in
+one of them: 2009 then has scored cell-days but no positive, hence no fold AUC (checked 2026-12-06).
 Writes OUT/summary.json and prints it. Nothing here reads validation or test days.
 """
 
@@ -78,8 +84,8 @@ def recall_at(q: np.ndarray, y: np.ndarray, frac: float) -> float:
     return float(y[alarm].sum() / max(y.sum(), 1))
 
 
-def loyo_auc(D, yy, yrs, ddu) -> float:
-    """Pooled out-of-fold AUC (scores ranked within their year), as in main."""
+def loyo_scores(D, yy, yrs, ddu) -> np.ndarray:
+    """Out-of-fold decision scores, leaving one train year out with the HORIZON_DAYS purge (NaN if unscored)."""
     score = np.full(len(yy), np.nan)
     for y_out in YEARS:
         test = yrs == y_out
@@ -91,8 +97,24 @@ def loyo_auc(D, yy, yrs, ddu) -> float:
         sc = StandardScaler().fit(D[train])
         lr = LogisticRegression(C=1.0, max_iter=2000).fit(sc.transform(D[train]), yy[train])
         score[test] = lr.decision_function(sc.transform(D[test]))
+    return score
+
+
+def pooled_auc(score, yy, yrs) -> float:
+    """AUC over the scored rows, scores ranked within their held-out year first."""
     m = np.isfinite(score)
     return float(roc_auc_score(yy[m], year_rank(score[m], yrs[m])))
+
+
+def loyo_auc(D, yy, yrs, ddu) -> float:
+    """Pooled out-of-fold AUC (scores ranked within their year), as in main."""
+    return pooled_auc(loyo_scores(D, yy, yrs, ddu), yy, yrs)
+
+
+def fold_table(yy, yrs) -> dict:
+    """Cell-days and positives of each train year among the rows scored. A year with no positive has no fold
+    AUC: its rows still enter the pooled AUC, as negatives only."""
+    return {str(y): {"cell_days": int((yrs == y).sum()), "positives": int(yy[yrs == y].sum())} for y in YEARS}
 
 
 def load_features(args):
@@ -187,28 +209,22 @@ def main(argv=None) -> int:
         y = lab[target][:, tr].reshape(-1)
         use = ok & (y >= 0)
         yy, yrs, cid, did = y[use].astype(int), yr[day_idx[use]], cell_idx[use], day_idx[use]
-        res = {"positives": int(yy.sum()), "cell_days": int(use.sum())}
+        folds = fold_table(yy, yrs)
+        res = {"positives": int(yy.sum()), "cell_days": int(use.sum()), "folds": folds}
+        with_pos = np.isin(yrs, [int(y) for y, f in folds.items() if f["positives"] > 0])
         for model in list(MODELS) + (["deep"] if args.deep else []):
             D = design(flat[use], names, model)
-            score = np.full(len(yy), np.nan)
+            score = loyo_scores(D, yy, yrs, dd[did])
             fold_auc = {}
             for y_out in YEARS:
-                test = yrs == y_out
-                lo, hi = dt.date(y_out, 1, 1), dt.date(y_out + 1, 1, 1)
-                ddu = dd[did]
-                near = ((ddu >= lo - dt.timedelta(days=P.HORIZON_DAYS)) & (ddu < hi + dt.timedelta(days=P.HORIZON_DAYS)))
-                train = ~test & ~near
-                if yy[train].sum() == 0 or test.sum() == 0:
-                    continue
-                sc = StandardScaler().fit(D[train])
-                lr = LogisticRegression(C=1.0, max_iter=2000).fit(sc.transform(D[train]), yy[train])
-                score[test] = lr.decision_function(sc.transform(D[test]))
+                test = (yrs == y_out) & np.isfinite(score)
                 if 0 < yy[test].sum() < test.sum():
                     fold_auc[str(y_out)] = round(float(roc_auc_score(yy[test], score[test])), 3)
             m = np.isfinite(score)
             q = year_rank(score[m], yrs[m])
             ym = yy[m]
-            r = {"auc": round(float(roc_auc_score(ym, q)), 3), "fold_auc": fold_auc}
+            r = {"auc": round(float(roc_auc_score(ym, q)), 3), "fold_auc": fold_auc,
+                 "auc_years_with_positives": round(pooled_auc(np.where(with_pos, score, np.nan), yy, yrs), 3)}
             for frac in (0.01, 0.05, 0.10):
                 r[f"recall@{int(frac * 100)}%"] = round(recall_at(q, ym, frac), 3)
             # event level: rank of the event's cell among cells scored on the day before the event
